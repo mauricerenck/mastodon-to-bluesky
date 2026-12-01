@@ -21,6 +21,7 @@ import {
     saveLastProcessedMarker,
     loadThreadState,
     saveThreadState,
+    MAX_THREAD_STATE_ENTRIES,
     splitText,
     sanitizeHtml,
     loadAttachments,
@@ -183,6 +184,26 @@ describe("utils", () => {
                 JSON.stringify(threadState, null, 2),
                 "utf-8"
             );
+        });
+
+        it("should drop the oldest entries beyond the limit when saving", async () => {
+            mockMkdir.mockResolvedValue(undefined);
+            mockWriteFile.mockResolvedValue(undefined);
+            const reference = { uri: "at://post", cid: "cid-post" };
+            const largeState: Record<string, { root: typeof reference; parent: typeof reference }> = {};
+            for (let index = 1; index <= MAX_THREAD_STATE_ENTRIES + 5; index++) {
+                // IDs with different lengths ensure numeric (not lexicographic) ordering is used
+                largeState[String(index * 1000)] = { root: reference, parent: reference };
+            }
+
+            await saveThreadState(largeState);
+
+            const savedKeys = Object.keys(largeState);
+            expect(savedKeys).toHaveLength(MAX_THREAD_STATE_ENTRIES);
+            expect(savedKeys).not.toContain("1000");
+            expect(savedKeys).not.toContain("5000");
+            expect(savedKeys).toContain("6000");
+            expect(savedKeys).toContain(String((MAX_THREAD_STATE_ENTRIES + 5) * 1000));
         });
     });
 

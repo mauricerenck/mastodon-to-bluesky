@@ -49,4 +49,29 @@ describe("logger", () => {
         expect(firstPayload.context.secondaryError).toBe("timeout");
         expect(secondPayload.context.error).toEqual({ message: "plain failure" });
     });
+
+    it("serializes Error values stored under any context key", () => {
+        const consoleSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+        logger.warn("Upload failed", { uploadError: new Error("Too large"), nested: { inner: new Error("Inner") } });
+
+        const payload = JSON.parse(consoleSpy.mock.calls[0][0] as string);
+        expect(payload.context.uploadError).toMatchObject({ name: "Error", message: "Too large" });
+        expect(payload.context.nested.inner).toMatchObject({ name: "Error", message: "Inner" });
+    });
+
+    it("does not throw on circular references or BigInt values", () => {
+        const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+        const circular: Record<string, unknown> = { name: "loop" };
+        circular.self = circular;
+        const shared = { value: 1 };
+
+        expect(() => logger.info("Odd context", { circular, big: 10n, a: shared, b: shared })).not.toThrow();
+
+        const payload = JSON.parse(consoleSpy.mock.calls[0][0] as string);
+        expect(payload.context.circular).toEqual({ name: "loop", self: "[Circular]" });
+        expect(payload.context.big).toBe("10");
+        expect(payload.context.a).toEqual({ value: 1 });
+        expect(payload.context.b).toEqual({ value: 1 });
+    });
 });

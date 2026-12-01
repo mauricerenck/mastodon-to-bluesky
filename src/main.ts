@@ -41,10 +41,9 @@ async function main() {
 
         const threadState = await loadThreadState();
         const threadPlan = buildConsecutiveThreadPlan(statuses);
-        const statusesInOrder = [...statuses].reverse();
 
         let newestMarker: ProcessedPostMarker = { createdAt: 0, id: null };
-        for (const status of statusesInOrder) {
+        for (const status of statuses) {
             const currentMarker = getProcessedPostMarker(status);
             if (compareProcessedPostMarkers(currentMarker, newestMarker) > 0) {
                 newestMarker = currentMarker;

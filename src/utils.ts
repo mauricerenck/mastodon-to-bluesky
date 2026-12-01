@@ -162,7 +162,34 @@ export const loadThreadState = async (): Promise<BlueskyThreadState> => {
     }
 };
 
+/**
+ * Upper bound of persisted thread state entries. Only recent statuses can still receive
+ * replies that are crossposted, so older entries are dropped to keep the file small.
+ */
+export const MAX_THREAD_STATE_ENTRIES = 1000;
+
+/**
+ * Remove the oldest entries (by Mastodon status ID) beyond MAX_THREAD_STATE_ENTRIES.
+ * Mutates and returns the given state.
+ */
+export const pruneThreadState = (threadState: BlueskyThreadState): BlueskyThreadState => {
+    const statusIds = Object.keys(threadState);
+    if (statusIds.length <= MAX_THREAD_STATE_ENTRIES) {
+        return threadState;
+    }
+
+    const idsToRemove = statusIds.sort(comparePostIds).slice(0, statusIds.length - MAX_THREAD_STATE_ENTRIES);
+    for (const statusId of idsToRemove) {
+        delete threadState[statusId];
+    }
+
+    logger.debug("Pruned thread state", { removed: idsToRemove.length, remaining: MAX_THREAD_STATE_ENTRIES });
+    return threadState;
+};
+
 export const saveThreadState = async (threadState: BlueskyThreadState) => {
+    pruneThreadState(threadState);
+
     try {
         await fs.mkdir(dataDirectory, { recursive: true });
         await fs.writeFile(threadStateFile, JSON.stringify(threadState, null, 2), "utf-8");

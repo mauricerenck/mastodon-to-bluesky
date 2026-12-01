@@ -67,7 +67,7 @@ BLUESKY_MAX_POST_LENGTH=300
 INTERVAL_MINUTES=5
 LOG_LEVEL=info
 MAX_POST_ATTEMPTS=5
-IGNORE_TAGS: 'tag1,tag2'
+IGNORE_TAGS=tag1,tag2
 ```
 
 `INTERVAL_MINUTES` controls the polling interval in minutes.

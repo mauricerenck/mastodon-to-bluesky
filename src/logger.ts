@@ -63,8 +63,53 @@ function normalizeContext(context?: Record<string, unknown>) {
     }
 
     return Object.fromEntries(
-        Object.entries(context).map(([key, value]) => [key, key === "error" ? serializeError(value) : value])
+        Object.entries(context).map(([key, value]) => [
+            key,
+            key === "error" || value instanceof Error ? serializeError(value) : value
+        ])
     );
+}
+
+/**
+ * JSON.stringify that never throws: circular references and BigInt values are replaced
+ * and nested Error instances are serialized instead of becoming "{}".
+ */
+function safeStringify(payload: unknown): string {
+    const ancestors: object[] = [];
+
+    try {
+        return JSON.stringify(payload, function (this: unknown, _key, value: unknown) {
+            if (typeof value === "bigint") {
+                return value.toString();
+            }
+
+            if (value instanceof Error) {
+                return serializeError(value);
+            }
+
+            if (typeof value !== "object" || value === null) {
+                return value;
+            }
+
+            // Track only the current path so repeated (non-circular) references are kept.
+            while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+                ancestors.pop();
+            }
+            if (ancestors.includes(value)) {
+                return "[Circular]";
+            }
+            ancestors.push(value);
+
+            return value;
+        });
+    } catch (error) {
+        return JSON.stringify({
+            ts: new Date().toISOString(),
+            level: "error",
+            message: "Failed to serialize log entry",
+            context: { error: String(error) }
+        });
+    }
 }
 
 function writeLog(level: LogLevel, message: string, context?: Record<string, unknown>) {
@@ -80,7 +125,7 @@ function writeLog(level: LogLevel, message: string, context?: Record<string, unk
         ...(normalizedContext ? { context: normalizedContext } : {})
     };
 
-    const output = JSON.stringify(payload);
+    const output = safeStringify(payload);
     if (level === "error") {
         console.error(output);
         return;
