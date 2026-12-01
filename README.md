@@ -66,19 +66,22 @@ BLUESKY_PASSWORD=PASSWORD
 BLUESKY_MAX_POST_LENGTH=300
 INTERVAL_MINUTES=5
 LOG_LEVEL=info
+MAX_POST_ATTEMPTS=5
 IGNORE_TAGS: 'tag1,tag2'
 ```
 
 `INTERVAL_MINUTES` controls the polling interval in minutes.
+
+`MAX_POST_ATTEMPTS` (default `5`) limits how often posting a single toot is retried. A failed toot is retried in the next polling cycle; newer toots wait until it succeeds. After the configured number of failed attempts the toot is skipped so that a permanent error does not block all following toots. The counter lives in memory and is reset on restart.
 
 ## Persisted state
 
 The script stores its processing state in the `data/` directory:
 
 - `lastProcessedPostId.txt` stores the `createdAt` timestamp and Mastodon `id` of the newest processed post. Existing numeric values from older versions are migrated automatically.
-- `threadState.json` maps Mastodon status IDs to their Bluesky thread root and current parent.
+- `threadState.json` maps Mastodon status IDs to their Bluesky thread root and current parent. While a long toot that is split into several Bluesky posts is only partially published, its entry additionally stores `completedParts`, so a retry continues with the missing parts instead of posting the first ones again.
 
-Both files are created automatically when they do not exist. A missing `threadState.json` is initialized as an empty state, so new root posts can still be published. Existing Mastodon replies cannot be linked to their previous Bluesky thread until the corresponding state is restored.
+Both files are created automatically when they do not exist. A missing `threadState.json` is initialized as an empty state, so new root posts can still be published. A Mastodon reply whose parent is not known in the thread state (for example because the parent was posted by an older version) is published as a new Bluesky thread.
 
 Keep the `data/` directory persistent across restarts. The provided Docker Compose configuration mounts it to a named volume for this purpose.
 

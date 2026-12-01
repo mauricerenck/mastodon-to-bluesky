@@ -15,7 +15,12 @@ export type ProcessedPostMarker = {
     id: string | null;
 };
 
-export type BlueskyThreadState = Record<string, BlueskyThreadReference>;
+export type BlueskyThreadStateEntry = BlueskyThreadReference & {
+    /** Set while a split message is only partially published; removed once all parts are posted. */
+    completedParts?: number;
+};
+
+export type BlueskyThreadState = Record<string, BlueskyThreadStateEntry>;
 
 /**
  * Load the last processed Mastodon post marker.
@@ -186,8 +191,13 @@ function isBlueskyThreadState(value: unknown): value is BlueskyThreadState {
             return false;
         }
 
-        const thread = entry as { root?: unknown; parent?: unknown };
-        return isBlueskyPostReference(thread.root) && isBlueskyPostReference(thread.parent);
+        const thread = entry as { root?: unknown; parent?: unknown; completedParts?: unknown };
+        return (
+            isBlueskyPostReference(thread.root) &&
+            isBlueskyPostReference(thread.parent) &&
+            (thread.completedParts === undefined ||
+                (Number.isSafeInteger(thread.completedParts) && (thread.completedParts as number) > 0))
+        );
     });
 }
 

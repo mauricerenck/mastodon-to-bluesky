@@ -3,11 +3,10 @@ import { getIntegerEnv } from "../config.js";
 import { logger } from "../logger.js";
 import type { Attachment } from "../mastodon/types.js";
 import { sanitizeHtml, splitText, urlToUint8Array } from "../utils.js";
-import type { BlueskyThreadReference, BlueSkySettings } from "./types.js";
+import type { BlueskyPostProgress, BlueskyPostReference, BlueskyThreadReference, BlueSkySettings } from "./types.js";
 
 let settings: BlueSkySettings = null!;
 let agent: AtpAgent = null!;
-type BlueskyPostResponse = Awaited<ReturnType<AtpAgent["post"]>>;
 type BlueskyMessage = Awaited<ReturnType<typeof createBlueskyMessage>> & { reply?: BlueskyThreadReference };
 
 export const resetCache = () => {
@@ -52,58 +51,70 @@ function loadSettings() {
     } as BlueSkySettings;
 }
 
+export type BlueskyPostOptions = {
+    /** Progress of an earlier, partially published attempt of the same message. */
+    resumeFrom?: BlueskyPostProgress;
+    /** Called after every published part so callers can persist the progress. */
+    onProgress?: (progress: BlueskyPostProgress) => Promise<void> | void;
+};
+
 export const post = async (
     message: string,
     attachments: readonly Attachment[],
-    blueskyThread?: BlueskyThreadReference
+    blueskyThread?: BlueskyThreadReference,
+    options: BlueskyPostOptions = {}
 ): Promise<BlueskyThreadReference> => {
+    const { resumeFrom, onProgress } = options;
     const messageParts = splitText(sanitizeHtml(message), settings.maxPostLength);
-    const uploadedImages = await uploadImages(attachments);
+    const startIndex = resumeFrom ? Math.min(resumeFrom.completedParts, messageParts.length) : 0;
 
-    let rootMessage: BlueskyMessage = await createBlueskyMessage(messageParts[0]);
-    if (blueskyThread) {
-        rootMessage = {
-            ...rootMessage,
-            reply: {
-                root: blueskyThread.root,
-                parent: blueskyThread.parent
-            }
-        };
-    }
+    // Reference of the last published part of this message (if any).
+    let current: BlueskyThreadReference | undefined = resumeFrom
+        ? { root: resumeFrom.root, parent: resumeFrom.parent }
+        : undefined;
 
-    const embedPart =
-        uploadedImages.length === 0
-            ? {}
-            : {
-                  embed: {
-                      images: uploadedImages.map((image) => ({
-                          alt: image.altText,
-                          image: image.blob
-                      })),
-                      $type: "app.bsky.embed.images"
+    // Images belong to the first part only; skip the upload when it was already published.
+    const uploadedImages = startIndex === 0 ? await uploadImages(attachments) : [];
+
+    for (let index = startIndex; index < messageParts.length; index++) {
+        const partMessage: BlueskyMessage = await createBlueskyMessage(messageParts[index]);
+        const replyTo = current ?? blueskyThread;
+        if (replyTo) {
+            partMessage.reply = { root: replyTo.root, parent: replyTo.parent };
+        }
+
+        const embedPart =
+            index === 0 && uploadedImages.length > 0
+                ? {
+                      embed: {
+                          images: uploadedImages.map((image) => ({
+                              alt: image.altText,
+                              image: image.blob
+                          })),
+                          $type: "app.bsky.embed.images"
+                      }
                   }
-              };
-    const rootMessageResponse = await agent.post({
-        ...rootMessage,
-        ...embedPart
-    });
+                : {};
 
-    let parentMessageResponse = rootMessageResponse;
-    for (let index = 1; index < messageParts.length; index++) {
-        const replyMessage = await createBlueskyMessage(messageParts[index]);
-        parentMessageResponse = await agent.post({
-            ...replyMessage,
-            reply: {
-                root: blueskyThread?.root ?? rootMessageResponse,
-                parent: parentMessageResponse
-            }
+        const response = await agent.post({
+            ...partMessage,
+            ...embedPart
         });
+        const postReference: BlueskyPostReference = { uri: response.uri, cid: response.cid };
+
+        current = {
+            root: replyTo?.root ?? postReference,
+            parent: postReference
+        };
+
+        await onProgress?.({ ...current, completedParts: index + 1 });
     }
 
-    return {
-        root: blueskyThread?.root ?? rootMessageResponse,
-        parent: parentMessageResponse
-    };
+    if (!current) {
+        throw new Error("Bluesky post produced no message parts");
+    }
+
+    return current;
 };
 
 async function loginInternal(url: string, handle: string, password: string): Promise<AtpAgent> {

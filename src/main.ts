@@ -21,7 +21,15 @@ const intervalMinutes = getIntegerEnv("INTERVAL_MINUTES", {
     min: 1,
     max: 1440
 });
-logger.info("Configured polling interval", { intervalMinutes });
+const maxPostAttempts = getIntegerEnv("MAX_POST_ATTEMPTS", {
+    defaultValue: 5,
+    min: 1,
+    max: 100
+});
+logger.info("Configured polling interval", { intervalMinutes, maxPostAttempts });
+
+// Failed attempts per Mastodon status ID. Kept in memory: a restart grants fresh attempts.
+const failedAttempts = new Map<string, number>();
 
 async function main() {
     try {
@@ -66,7 +74,8 @@ async function main() {
                 continue;
             }
 
-            if (threadState[status.id]) {
+            const existingEntry = threadState[status.id];
+            if (existingEntry && existingEntry.completedParts === undefined) {
                 if (compareProcessedPostMarkers(currentMarker, lastSuccessfulMarker) > 0) {
                     lastSuccessfulMarker = currentMarker;
                 }
@@ -76,36 +85,75 @@ async function main() {
             let threadReference: BlueskyThreadReference | undefined;
             if (continuesThread) {
                 const parentStatusId = status.in_reply_to_id;
-                threadReference = parentStatusId ? threadState[parentStatusId] : undefined;
+                const parentEntry = parentStatusId ? threadState[parentStatusId] : undefined;
 
-                if (!threadReference) {
-                    logger.warn("Skipping status because its Bluesky thread parent is unavailable", {
+                if (parentEntry) {
+                    threadReference = { root: parentEntry.root, parent: parentEntry.parent };
+                } else {
+                    // Without a known Bluesky parent the reply cannot be linked. Post it as a new
+                    // thread instead of blocking every following status.
+                    logger.warn("Bluesky thread parent is unavailable, posting status as a new thread", {
                         statusId: status.id,
                         parentStatusId
                     });
-                    processingFailed = true;
-                    break;
                 }
             }
 
+            const resumeFrom = existingEntry?.completedParts
+                ? {
+                      root: existingEntry.root,
+                      parent: existingEntry.parent,
+                      completedParts: existingEntry.completedParts
+                  }
+                : undefined;
+
             try {
-                logger.info("Posting status to Bluesky", { statusId: status.id, createdAt: status.created_at });
+                logger.info("Posting status to Bluesky", {
+                    statusId: status.id,
+                    createdAt: status.created_at,
+                    ...(resumeFrom ? { resumeAfterPart: resumeFrom.completedParts } : {})
+                });
 
                 const attachments = await loadAttachments(status);
-                const postResult = threadReference
-                    ? await bluesky.post(status.content, attachments, threadReference)
-                    : await bluesky.post(status.content, attachments);
+                const postResult = await bluesky.post(status.content, attachments, threadReference, {
+                    resumeFrom,
+                    onProgress: async (progress) => {
+                        // Persist every published part so a retry continues instead of duplicating it.
+                        threadState[status.id] = progress;
+                        await saveThreadState(threadState);
+                    }
+                });
 
-                threadState[status.id] = postResult;
+                threadState[status.id] = { root: postResult.root, parent: postResult.parent };
                 await saveThreadState(threadState);
+                failedAttempts.delete(status.id);
                 if (compareProcessedPostMarkers(currentMarker, lastSuccessfulMarker) > 0) {
                     lastSuccessfulMarker = currentMarker;
                 }
             } catch (error) {
-                logger.error("Posting to Bluesky failed", {
+                const attempts = (failedAttempts.get(status.id) ?? 0) + 1;
+
+                if (attempts >= maxPostAttempts) {
+                    logger.error("Posting to Bluesky failed repeatedly, skipping status", {
+                        statusId: status.id,
+                        createdAt: status.created_at,
+                        attempts,
+                        error
+                    });
+                    failedAttempts.delete(status.id);
+                    if (compareProcessedPostMarkers(currentMarker, lastSuccessfulMarker) > 0) {
+                        lastSuccessfulMarker = currentMarker;
+                    }
+                    continue;
+                }
+
+                failedAttempts.set(status.id, attempts);
+                logger.error("Posting to Bluesky failed, will retry in the next cycle", {
                     statusId: status.id,
                     createdAt: status.created_at,
                     currentMarker,
+                    attempts,
+                    maxPostAttempts,
                     error
                 });
                 processingFailed = true;

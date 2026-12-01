@@ -366,5 +366,49 @@ describe("bluesky", () => {
             });
             expect(result).toEqual({ root: existingRoot, parent: newReply });
         });
+
+        it("should report progress after every published part", async () => {
+            const rootResponse = { uri: "at://root", cid: "cid-root" };
+            const replyResponse = { uri: "at://reply", cid: "cid-reply" };
+            mockPost.mockResolvedValueOnce(rootResponse).mockResolvedValueOnce(replyResponse);
+            const onProgress = vi.fn();
+
+            const longText = "A".repeat(150) + " " + "B".repeat(150) + " " + "C".repeat(100);
+            await post(longText, [], undefined, { onProgress });
+
+            expect(onProgress).toHaveBeenNthCalledWith(1, {
+                root: rootResponse,
+                parent: rootResponse,
+                completedParts: 1
+            });
+            expect(onProgress).toHaveBeenNthCalledWith(2, {
+                root: rootResponse,
+                parent: replyResponse,
+                completedParts: 2
+            });
+        });
+
+        it("should resume after already published parts without reposting or re-uploading", async () => {
+            mockUploadBlob.mockResolvedValue({ success: true, data: { blob: { ref: "blob" } } });
+            const rootResponse = { uri: "at://root", cid: "cid-root" };
+            const replyResponse = { uri: "at://reply", cid: "cid-reply" };
+            mockPost.mockResolvedValueOnce(replyResponse);
+
+            const longText = "A".repeat(150) + " " + "B".repeat(150) + " " + "C".repeat(100);
+            const attachments: Attachment[] = [
+                { url: "https://example.com/img.jpg", altText: "Photo", type: "image", mimeType: "image/jpeg" }
+            ];
+
+            const result = await post(longText, attachments, undefined, {
+                resumeFrom: { root: rootResponse, parent: rootResponse, completedParts: 1 }
+            });
+
+            expect(mockUploadBlob).not.toHaveBeenCalled();
+            expect(mockPost).toHaveBeenCalledTimes(1);
+            expect(mockPost.mock.calls[0][0].text).not.toContain("A");
+            expect(mockPost.mock.calls[0][0].reply).toEqual({ root: rootResponse, parent: rootResponse });
+            expect(mockPost.mock.calls[0][0].embed).toBeUndefined();
+            expect(result).toEqual({ root: rootResponse, parent: replyResponse });
+        });
     });
 });
