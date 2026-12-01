@@ -14,19 +14,19 @@
   "author": "Maurice Renck <hello@maurice-renck.de>",
   "license": "MIT",
   "dependencies": {
-    "@atproto/api": "^0.20.42",
-    "dotenv": "^17.4.2",
-    "sanitize-html": "^2.17.7"
+    "@atproto/api": "^0.32.5",
+    "dotenv": "^18.0.10",
+    "sanitize-html": "^2.18.2"
   },
   "devDependencies": {
     "@semantic-release/changelog": "^6.0.3",
     "@semantic-release/git": "^11.0.1",
-    "@types/node": "^22.20.1",
-    "@types/sanitize-html": "^2.16.1",
-    "@vitest/coverage-v8": "^4.1.11",
+    "@types/node": "^22.20.5",
+    "@types/sanitize-html": "^2.16.2",
+    "@vitest/coverage-v8": "^5.1.1",
     "istanbul-badges-readme": "^1.9.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.11"
+    "vitest": "^5.1.1"
   }
 }
