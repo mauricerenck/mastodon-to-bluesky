@@ -1,10 +1,13 @@
 import { RichText, AtpAgent } from "@atproto/api";
+import { getIntegerEnv } from "../config.js";
+import { logger } from "../logger.js";
 import type { Attachment } from "../mastodon/types.js";
 import { sanitizeHtml, splitText, urlToUint8Array } from "../utils.js";
-import type { BlueSkySettings } from "./types.js";
+import type { BlueskyPostProgress, BlueskyPostReference, BlueskyThreadReference, BlueSkySettings } from "./types.js";
 
 let settings: BlueSkySettings = null!;
 let agent: AtpAgent = null!;
+type BlueskyMessage = Awaited<ReturnType<typeof createBlueskyMessage>> & { reply?: BlueskyThreadReference };
 
 export const resetCache = () => {
     settings = null!;
@@ -34,7 +37,11 @@ function loadSettings() {
     const password = process.env.BLUESKY_PASSWORD;
     if (!password) throw new Error("BLUESKY_PASSWORD");
 
-    const maxPostLength = parseInt(process.env.BLUESKY_MAX_POST_LENGTH ?? "300");
+    const maxPostLength = getIntegerEnv("BLUESKY_MAX_POST_LENGTH", {
+        defaultValue: 300,
+        min: 50,
+        max: 3000
+    });
 
     return {
         url,
@@ -44,43 +51,70 @@ function loadSettings() {
     } as BlueSkySettings;
 }
 
-export const post = async (message: string, attachments: Attachment[]) => {
+export type BlueskyPostOptions = {
+    /** Progress of an earlier, partially published attempt of the same message. */
+    resumeFrom?: BlueskyPostProgress;
+    /** Called after every published part so callers can persist the progress. */
+    onProgress?: (progress: BlueskyPostProgress) => Promise<void> | void;
+};
+
+export const post = async (
+    message: string,
+    attachments: readonly Attachment[],
+    blueskyThread?: BlueskyThreadReference,
+    options: BlueskyPostOptions = {}
+): Promise<BlueskyThreadReference> => {
+    const { resumeFrom, onProgress } = options;
     const messageParts = splitText(sanitizeHtml(message), settings.maxPostLength);
-    const uploadedImages = await uploadImages(attachments);
+    const startIndex = resumeFrom ? Math.min(resumeFrom.completedParts, messageParts.length) : 0;
 
-    const rootMessage = await createBlueskyMessage(messageParts[0]);
-    const embedPart =
-        uploadedImages.length === 0
-            ? {}
-            : {
-                  embed: {
-                      images: uploadedImages.map((image) => ({
-                          alt: image.altText,
-                          image: image.blob
-                      })),
-                      $type: "app.bsky.embed.images"
+    // Reference of the last published part of this message (if any).
+    let current: BlueskyThreadReference | undefined = resumeFrom
+        ? { root: resumeFrom.root, parent: resumeFrom.parent }
+        : undefined;
+
+    // Images belong to the first part only; skip the upload when it was already published.
+    const uploadedImages = startIndex === 0 ? await uploadImages(attachments) : [];
+
+    for (let index = startIndex; index < messageParts.length; index++) {
+        const partMessage: BlueskyMessage = await createBlueskyMessage(messageParts[index]);
+        const replyTo = current ?? blueskyThread;
+        if (replyTo) {
+            partMessage.reply = { root: replyTo.root, parent: replyTo.parent };
+        }
+
+        const embedPart =
+            index === 0 && uploadedImages.length > 0
+                ? {
+                      embed: {
+                          images: uploadedImages.map((image) => ({
+                              alt: image.altText,
+                              image: image.blob
+                          })),
+                          $type: "app.bsky.embed.images"
+                      }
                   }
-              };
-    const rootMessageResponse = await agent.post({
-        ...rootMessage,
-        ...embedPart
-    });
+                : {};
 
-    if (messageParts.length === 1) {
-        return;
-    }
-
-    let replyMessageResponse = null;
-    for (let index = 1; index < messageParts.length; index++) {
-        const replyMessage = await createBlueskyMessage(messageParts[index]);
-        replyMessageResponse = await agent.post({
-            ...replyMessage,
-            reply: {
-                root: rootMessageResponse,
-                parent: replyMessageResponse ?? rootMessageResponse
-            }
+        const response = await agent.post({
+            ...partMessage,
+            ...embedPart
         });
+        const postReference: BlueskyPostReference = { uri: response.uri, cid: response.cid };
+
+        current = {
+            root: replyTo?.root ?? postReference,
+            parent: postReference
+        };
+
+        await onProgress?.({ ...current, completedParts: index + 1 });
     }
+
+    if (!current) {
+        throw new Error("Bluesky post produced no message parts");
+    }
+
+    return current;
 };
 
 async function loginInternal(url: string, handle: string, password: string): Promise<AtpAgent> {
@@ -93,21 +127,21 @@ async function loginInternal(url: string, handle: string, password: string): Pro
         });
         if (!response.success) throw new Error("login failed");
 
-        console.log("🔒 Successfully logged in to Bluesky");
+        logger.info("Successfully logged in to Bluesky", { handle });
         return agent;
     } catch (error) {
-        console.error("🔒 Login to Bluesky failed:", error);
+        logger.error("Login to Bluesky failed", { handle, error });
         throw error;
     }
 }
 
-async function uploadImages(attachments: Attachment[]) {
+async function uploadImages(attachments: readonly Attachment[]) {
     const images = attachments.filter((attachment) => attachment.type === "image");
     const uploadedImages = [] as Attachment[];
 
     for (const image of images) {
         if (!image.mimeType) {
-            console.log("skip image without mime-type", image.url);
+            logger.warn("Skipping image upload without mime-type", { url: image.url });
             continue;
         }
 
@@ -124,7 +158,7 @@ async function uploadImages(attachments: Attachment[]) {
                 blob: data.blob
             });
         } catch (err) {
-            console.error("can't upload image", image.url, err);
+            logger.error("Image upload failed", { url: image.url, error: err });
         }
     }
 

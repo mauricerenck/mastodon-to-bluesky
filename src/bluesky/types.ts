@@ -4,3 +4,18 @@ export type BlueSkySettings = {
     password: string;
     maxPostLength: number;
 };
+
+export type BlueskyPostReference = {
+    uri: string;
+    cid: string;
+};
+
+export type BlueskyThreadReference = {
+    root: BlueskyPostReference;
+    parent: BlueskyPostReference;
+};
+
+/** Reference of the last published part plus the number of parts already published. */
+export type BlueskyPostProgress = BlueskyThreadReference & {
+    completedParts: number;
+};
