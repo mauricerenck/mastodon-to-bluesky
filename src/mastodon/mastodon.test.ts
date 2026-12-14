@@ -181,11 +181,98 @@ describe("mastodon", () => {
             const fetchMock = mockFetch(responses);
             vi.stubGlobal("fetch", fetchMock);
 
-            const result = await fetchNewToots();
+            const result = await fetchNewToots({ createdAt: new Date("2026-01-01T00:00:00.000Z").getTime(), id: null });
 
             expect(result).toHaveLength(2);
             expect(result.map((status) => status.id)).toEqual(["1", "2"]);
             expect(fetchMock).toHaveBeenCalledWith(nextLink);
+        });
+
+        describe("pagination stop", () => {
+            const STATUSES_URL = `${INSTANCE_URL}/api/v1/accounts/${ACCOUNT_ID}/statuses`;
+            const PAGE_2_URL = `${STATUSES_URL}?max_id=page2`;
+            const PAGE_3_URL = `${STATUSES_URL}?max_id=page3`;
+            const processedMarker = { createdAt: new Date("2026-04-01T12:00:00.000Z").getTime(), id: "10" };
+
+            function setupPages(pages: Status[][]) {
+                const urls = [STATUSES_URL, PAGE_2_URL, PAGE_3_URL];
+                const responses = new Map<string, { ok: boolean; json: () => Promise<unknown>; headers?: Headers }>([
+                    [
+                        `${INSTANCE_URL}/api/v1/accounts/lookup?acct=${USERNAME}`,
+                        { ok: true, json: async () => makeAccount() }
+                    ]
+                ]);
+                pages.forEach((page, index) => {
+                    const next = urls[index + 1];
+                    responses.set(urls[index], {
+                        ok: true,
+                        json: async () => page,
+                        headers: next ? new Headers({ Link: `<${next}>; rel="next"` }) : new Headers()
+                    });
+                });
+                const fetchMock = mockFetch(responses);
+                vi.stubGlobal("fetch", fetchMock);
+                return fetchMock;
+            }
+
+            const newStatus = (id: string, overrides: Partial<Status> = {}) =>
+                makeStatus({ id, created_at: "2026-04-02T12:00:00.000Z", ...overrides });
+            const oldStatus = (id: string, overrides: Partial<Status> = {}) =>
+                makeStatus({ id, created_at: "2026-04-01T12:00:00.000Z", ...overrides });
+
+            it("should stop paging at the page that contains an already processed status", async () => {
+                const fetchMock = setupPages([[newStatus("12"), newStatus("11")], [oldStatus("10")], [oldStatus("9")]]);
+
+                const result = await fetchNewToots(processedMarker);
+
+                expect(result.map((status) => status.id)).toEqual(["12", "11", "10"]);
+                expect(fetchMock).toHaveBeenCalledWith(PAGE_2_URL);
+                expect(fetchMock).not.toHaveBeenCalledWith(PAGE_3_URL);
+            });
+
+            it("should load only the first page when it already contains a processed status", async () => {
+                const fetchMock = setupPages([[newStatus("11"), oldStatus("10")], [oldStatus("9")]]);
+
+                const result = await fetchNewToots(processedMarker);
+
+                expect(result.map((status) => status.id)).toEqual(["11", "10"]);
+                expect(fetchMock).not.toHaveBeenCalledWith(PAGE_2_URL);
+            });
+
+            it("should keep paging past processed statuses that are filtered out", async () => {
+                vi.stubEnv("IGNORE_TAGS", "ignored");
+                const fetchMock = setupPages([
+                    [newStatus("12")],
+                    [
+                        oldStatus("10", { reblog: makeStatus({ id: "original" }) }),
+                        oldStatus("9", { in_reply_to_id: "99", in_reply_to_account_id: "88" }),
+                        oldStatus("8", { tags: [{ name: "ignored", url: "https://example.com/ignored" }] })
+                    ],
+                    [oldStatus("7")]
+                ]);
+
+                const result = await fetchNewToots(processedMarker);
+
+                // "7" is the direct predecessor of "12" after filtering and must be part of the result
+                expect(result.map((status) => status.id)).toEqual(["12", "7"]);
+                expect(fetchMock).toHaveBeenCalledWith(PAGE_3_URL);
+            });
+
+            it("should load only the first page without a processed marker", async () => {
+                const fetchMock = setupPages([[newStatus("12")], [oldStatus("10")]]);
+
+                await fetchNewToots();
+
+                expect(fetchMock).not.toHaveBeenCalledWith(PAGE_2_URL);
+            });
+
+            it("should load only the first page for the initial processed marker", async () => {
+                const fetchMock = setupPages([[newStatus("12")], [oldStatus("10")]]);
+
+                await fetchNewToots({ createdAt: 0, id: null });
+
+                expect(fetchMock).not.toHaveBeenCalledWith(PAGE_2_URL);
+            });
         });
 
         it("should keep replies to own account", async () => {

@@ -40,7 +40,9 @@ function loadSettings() {
     const maxPostLength = getIntegerEnv("BLUESKY_MAX_POST_LENGTH", {
         defaultValue: 300,
         min: 50,
-        max: 3000
+        // Bluesky rejects posts longer than 300 characters (graphemes).
+        max: 300,
+        clampToRange: true
     });
 
     return {
@@ -65,7 +67,17 @@ export const post = async (
     options: BlueskyPostOptions = {}
 ): Promise<BlueskyThreadReference> => {
     const { resumeFrom, onProgress } = options;
-    const messageParts = splitText(sanitizeHtml(message), settings.maxPostLength);
+    const currentParts = splitText(sanitizeHtml(message), settings.maxPostLength);
+    // When resuming, continue with the parts of the original attempt so the thread stays
+    // coherent even if the toot was edited in the meantime.
+    const messageParts = resumeFrom?.parts ?? currentParts;
+    if (resumeFrom?.parts && !haveSameParts(resumeFrom.parts, currentParts)) {
+        logger.warn("Message changed since it was partially published, continuing with the original parts", {
+            completedParts: resumeFrom.completedParts,
+            originalParts: resumeFrom.parts.length,
+            currentParts: currentParts.length
+        });
+    }
     const startIndex = resumeFrom ? Math.min(resumeFrom.completedParts, messageParts.length) : 0;
 
     // Reference of the last published part of this message (if any).
@@ -107,7 +119,7 @@ export const post = async (
             parent: postReference
         };
 
-        await onProgress?.({ ...current, completedParts: index + 1 });
+        await onProgress?.({ ...current, completedParts: index + 1, parts: messageParts });
     }
 
     if (!current) {
@@ -116,6 +128,10 @@ export const post = async (
 
     return current;
 };
+
+function haveSameParts(left: readonly string[], right: readonly string[]) {
+    return left.length === right.length && left.every((part, index) => part === right[index]);
+}
 
 async function loginInternal(url: string, handle: string, password: string): Promise<AtpAgent> {
     const agent = new AtpAgent({ service: url });

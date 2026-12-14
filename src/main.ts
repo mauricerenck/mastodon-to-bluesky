@@ -3,9 +3,10 @@ import * as bluesky from "./bluesky/index.js";
 import * as mastodon from "./mastodon/index.js";
 import { getIntegerEnv } from "./config.js";
 import { logger } from "./logger.js";
-import { buildConsecutiveThreadPlan } from "./threading.js";
+import { buildConsecutiveThreadPlan, type ThreadedStatus } from "./threading.js";
+import type { Status } from "./mastodon/types.js";
 import type { BlueskyThreadReference } from "./bluesky/types.js";
-import type { ProcessedPostMarker } from "./utils.js";
+import type { BlueskyThreadState, ProcessedPostMarker } from "./utils.js";
 import {
     compareProcessedPostMarkers,
     getProcessedPostMarker,
@@ -31,15 +32,59 @@ logger.info("Configured polling interval", { intervalMinutes, maxPostAttempts })
 // Failed attempts per Mastodon status ID. Kept in memory: a restart grants fresh attempts.
 const failedAttempts = new Map<string, number>();
 
+// The persisted state is loaded once and then kept in memory. The in-memory copy stays
+// authoritative when writing it to disk fails, so a failed write can't cause duplicate posts
+// while the process keeps running. Failed writes are retried in the next cycle.
+let lastProcessedMarkerCache: ProcessedPostMarker | null = null;
+let threadStateCache: BlueskyThreadState | null = null;
+let markerNeedsPersist = false;
+let threadStateNeedsPersist = false;
+
+async function persistLastProcessedMarker(marker: ProcessedPostMarker) {
+    lastProcessedMarkerCache = marker;
+    try {
+        await saveLastProcessedMarker(marker);
+        markerNeedsPersist = false;
+        logger.info("Persisted new last processed post marker", { lastProcessedMarker: marker });
+    } catch {
+        // saveLastProcessedMarker already logged the error
+        markerNeedsPersist = true;
+        logger.warn("Keeping last processed post marker in memory, persisting is retried in the next cycle", {
+            lastProcessedMarker: marker
+        });
+    }
+}
+
+async function persistThreadState(threadState: BlueskyThreadState) {
+    try {
+        await saveThreadState(threadState);
+        threadStateNeedsPersist = false;
+    } catch {
+        // saveThreadState already logged the error
+        threadStateNeedsPersist = true;
+        logger.warn("Keeping thread state in memory, persisting is retried in the next cycle");
+    }
+}
+
 async function main() {
     try {
-        const lastProcessedMarker = await loadLastProcessedMarker();
+        if (lastProcessedMarkerCache === null) {
+            lastProcessedMarkerCache = await loadLastProcessedMarker();
+        } else if (markerNeedsPersist) {
+            await persistLastProcessedMarker(lastProcessedMarkerCache);
+        }
+        const lastProcessedMarker = lastProcessedMarkerCache;
         logger.info("Loaded last processed post marker", { lastProcessedMarker });
 
-        const statuses = await mastodon.fetchNewToots();
+        const statuses = await mastodon.fetchNewToots(lastProcessedMarker);
         logger.info("Fetched Mastodon statuses", { count: statuses.length });
 
-        const threadState = await loadThreadState();
+        if (threadStateCache === null) {
+            threadStateCache = await loadThreadState();
+        } else if (threadStateNeedsPersist) {
+            await persistThreadState(threadStateCache);
+        }
+        const threadState = threadStateCache;
         const threadPlan = buildConsecutiveThreadPlan(statuses);
 
         let newestMarker: ProcessedPostMarker = { createdAt: 0, id: null };
@@ -52,11 +97,12 @@ async function main() {
 
         if (lastProcessedMarker.createdAt === 0 && lastProcessedMarker.id === null) {
             if (newestMarker.createdAt > 0) {
-                await saveLastProcessedMarker(newestMarker);
-                logger.info("Persisted new last processed post marker", { lastProcessedMarker: newestMarker });
+                await persistLastProcessedMarker(newestMarker);
             }
             return;
         }
+
+        logSkippedReplies(statuses, threadPlan, lastProcessedMarker);
 
         let lastSuccessfulMarker = lastProcessedMarker;
         let processingFailed = false;
@@ -102,7 +148,8 @@ async function main() {
                 ? {
                       root: existingEntry.root,
                       parent: existingEntry.parent,
-                      completedParts: existingEntry.completedParts
+                      completedParts: existingEntry.completedParts,
+                      ...(existingEntry.parts ? { parts: existingEntry.parts } : {})
                   }
                 : undefined;
 
@@ -117,14 +164,14 @@ async function main() {
                 const postResult = await bluesky.post(status.content, attachments, threadReference, {
                     resumeFrom,
                     onProgress: async (progress) => {
-                        // Persist every published part so a retry continues instead of duplicating it.
+                        // Record every published part so a retry continues instead of duplicating it.
                         threadState[status.id] = progress;
-                        await saveThreadState(threadState);
+                        await persistThreadState(threadState);
                     }
                 });
 
                 threadState[status.id] = { root: postResult.root, parent: postResult.parent };
-                await saveThreadState(threadState);
+                await persistThreadState(threadState);
                 failedAttempts.delete(status.id);
                 if (compareProcessedPostMarkers(currentMarker, lastSuccessfulMarker) > 0) {
                     lastSuccessfulMarker = currentMarker;
@@ -140,6 +187,15 @@ async function main() {
                         error
                     });
                     failedAttempts.delete(status.id);
+
+                    // A partially published message is finished as it is: replies are attached
+                    // to its last published part and the partial progress is dropped.
+                    const partialEntry = threadState[status.id];
+                    if (partialEntry?.completedParts !== undefined) {
+                        threadState[status.id] = { root: partialEntry.root, parent: partialEntry.parent };
+                        await persistThreadState(threadState);
+                    }
+
                     if (compareProcessedPostMarkers(currentMarker, lastSuccessfulMarker) > 0) {
                         lastSuccessfulMarker = currentMarker;
                     }
@@ -165,11 +221,34 @@ async function main() {
                 ? lastSuccessfulMarker
                 : newestMarker;
         if (compareProcessedPostMarkers(targetMarker, lastProcessedMarker) > 0) {
-            await saveLastProcessedMarker(targetMarker);
-            logger.info("Persisted new last processed post marker", { lastProcessedMarker: targetMarker });
+            await persistLastProcessedMarker(targetMarker);
         }
     } catch (error) {
         logger.error("Main processing cycle failed", { error });
+    }
+}
+
+/**
+ * Replies that don't directly follow their parent status are not crossposted. Log the new
+ * ones so it is visible why they are missing on Bluesky.
+ */
+function logSkippedReplies(
+    statuses: readonly Status[],
+    threadPlan: readonly ThreadedStatus[],
+    lastProcessedMarker: ProcessedPostMarker
+) {
+    const plannedStatusIds = new Set(threadPlan.map(({ status }) => status.id));
+    for (const status of statuses) {
+        if (
+            status.in_reply_to_id !== null &&
+            !plannedStatusIds.has(status.id) &&
+            compareProcessedPostMarkers(getProcessedPostMarker(status), lastProcessedMarker) > 0
+        ) {
+            logger.info("Skipping reply that does not directly follow its parent status", {
+                statusId: status.id,
+                parentStatusId: status.in_reply_to_id
+            });
+        }
     }
 }
 

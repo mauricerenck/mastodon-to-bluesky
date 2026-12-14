@@ -18,6 +18,8 @@ export type ProcessedPostMarker = {
 export type BlueskyThreadStateEntry = BlueskyThreadReference & {
     /** Set while a split message is only partially published; removed once all parts are posted. */
     completedParts?: number;
+    /** Parts of the partially published message, so a retry continues with the original text. */
+    parts?: string[];
 };
 
 export type BlueskyThreadState = Record<string, BlueskyThreadStateEntry>;
@@ -218,12 +220,14 @@ function isBlueskyThreadState(value: unknown): value is BlueskyThreadState {
             return false;
         }
 
-        const thread = entry as { root?: unknown; parent?: unknown; completedParts?: unknown };
+        const thread = entry as { root?: unknown; parent?: unknown; completedParts?: unknown; parts?: unknown };
         return (
             isBlueskyPostReference(thread.root) &&
             isBlueskyPostReference(thread.parent) &&
             (thread.completedParts === undefined ||
-                (Number.isSafeInteger(thread.completedParts) && (thread.completedParts as number) > 0))
+                (Number.isSafeInteger(thread.completedParts) && (thread.completedParts as number) > 0)) &&
+            (thread.parts === undefined ||
+                (Array.isArray(thread.parts) && thread.parts.every((part) => typeof part === "string")))
         );
     });
 }

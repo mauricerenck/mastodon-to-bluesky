@@ -453,16 +453,8 @@ describe("main", () => {
             });
             const previousTimestamp = new Date("2026-04-01T00:00:00.000Z").getTime();
             const rootTimestamp = new Date(root.created_at).getTime();
-            mockLoadLastProcessedMarker
-                .mockResolvedValueOnce(makeProcessedMarker(previousTimestamp))
-                .mockResolvedValueOnce(makeProcessedMarker(rootTimestamp, "1"));
+            mockLoadLastProcessedMarker.mockResolvedValue(makeProcessedMarker(previousTimestamp));
             mockFetchNewToots.mockResolvedValueOnce([root]).mockResolvedValueOnce([reply, root]);
-            mockLoadThreadState.mockResolvedValueOnce({}).mockResolvedValueOnce({
-                [root.id]: {
-                    root: { uri: "at://root", cid: "cid-root" },
-                    parent: { uri: "at://root", cid: "cid-root" }
-                }
-            });
 
             const rootThread = {
                 root: { uri: "at://root", cid: "cid-root" },
@@ -479,6 +471,10 @@ describe("main", () => {
 
             expect(mockPost).toHaveBeenCalledTimes(2);
             expect(mockPost).toHaveBeenNthCalledWith(2, "Reply post", [], rootThread, expect.any(Object));
+            // the state of the first cycle is kept in memory and passed on to the next fetch
+            expect(mockLoadLastProcessedMarker).toHaveBeenCalledTimes(1);
+            expect(mockLoadThreadState).toHaveBeenCalledTimes(1);
+            expect(mockFetchNewToots).toHaveBeenLastCalledWith(makeProcessedMarker(rootTimestamp, "1"));
         });
     });
 
@@ -569,12 +565,178 @@ describe("main", () => {
             expect(savedStates).toEqual([{ "1": { root: firstPart, parent: firstPart, completedParts: 1 } }]);
             expect(mockSaveLastProcessedMarker).not.toHaveBeenCalled();
 
-            // next cycle loads the persisted partial entry, which must not count as finished
-            mockLoadThreadState.mockResolvedValueOnce(savedStates[0]);
+            // the next cycle continues with the partial entry, which must not count as finished
             await (intervalCallback as () => Promise<void>)();
 
             expect(mockPost).toHaveBeenCalledTimes(2);
             expect(savedStates.at(-1)).toEqual({ "1": { root: firstPart, parent: secondPart } });
+            expect(mockSaveLastProcessedMarker).toHaveBeenCalledWith(
+                makeProcessedMarker(new Date(status.created_at).getTime(), "1")
+            );
+        });
+    });
+
+    // ── Fetching & skipped replies ───────────────────────────────────
+
+    describe("fetching", () => {
+        it("should pass the last processed marker to fetchNewToots", async () => {
+            const marker = makeProcessedMarker(new Date("2026-04-01T00:00:00.000Z").getTime(), "7");
+            mockLoadLastProcessedMarker.mockResolvedValue(marker);
+
+            await importMain();
+
+            expect(mockFetchNewToots).toHaveBeenCalledWith(marker);
+        });
+
+        it("should log new replies that do not directly follow their parent", async () => {
+            const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+            const oldRoot = makeStatus({ id: "1", created_at: "2026-03-30T12:00:00.000Z", content: "Old root" });
+            const oldReply = makeStatus({
+                id: "2",
+                created_at: "2026-03-31T10:00:00.000Z",
+                in_reply_to_id: "99"
+            });
+            const other = makeStatus({ id: "3", created_at: "2026-04-02T12:00:00.000Z", content: "Other" });
+            const lateReply = makeStatus({
+                id: "4",
+                created_at: "2026-04-02T13:00:00.000Z",
+                content: "Late reply",
+                in_reply_to_id: "1"
+            });
+            mockLoadLastProcessedMarker.mockResolvedValue(
+                makeProcessedMarker(new Date("2026-04-01T00:00:00.000Z").getTime())
+            );
+            mockFetchNewToots.mockResolvedValue([lateReply, other, oldReply, oldRoot]);
+
+            await importMain();
+
+            expect(mockPost).toHaveBeenCalledTimes(1);
+            expect(mockPost).toHaveBeenCalledWith("Other", [], undefined, expect.any(Object));
+
+            const skipLogs = logSpy.mock.calls
+                .map(([line]) => JSON.parse(String(line)))
+                .filter((entry) => entry.message === "Skipping reply that does not directly follow its parent status");
+            // only the new reply is logged, the already processed one is not
+            expect(skipLogs).toHaveLength(1);
+            expect(skipLogs[0].context).toEqual({ statusId: "4", parentStatusId: "1" });
+        });
+    });
+
+    // ── Persistence failures ─────────────────────────────────────────
+
+    describe("persistence failures", () => {
+        const previousMarker = () => makeProcessedMarker(new Date("2026-04-01T00:00:00.000Z").getTime());
+
+        beforeEach(() => {
+            vi.spyOn(console, "warn").mockImplementation(() => {});
+            vi.spyOn(console, "error").mockImplementation(() => {});
+        });
+
+        it("should not repost a status when saving the thread state fails", async () => {
+            const status = makeStatus({ id: "1", created_at: "2026-04-02T12:00:00.000Z", content: "Long" });
+            const part = { uri: "at://part1", cid: "cid-part1" };
+            mockLoadLastProcessedMarker.mockResolvedValue(previousMarker());
+            mockFetchNewToots.mockResolvedValue([status]);
+            mockSaveThreadState.mockRejectedValue(new Error("disk full"));
+            mockPost.mockImplementation(async (_content, _attachments, _thread, options) => {
+                await options.onProgress({ root: part, parent: part, completedParts: 1, parts: ["Long"] });
+                return { root: part, parent: part };
+            });
+
+            await importMain();
+
+            expect(mockPost).toHaveBeenCalledTimes(1);
+            expect(mockSaveLastProcessedMarker).toHaveBeenCalledWith(
+                makeProcessedMarker(new Date(status.created_at).getTime(), "1")
+            );
+
+            // next cycle: the status is known in memory, and saving the state is retried
+            mockSaveThreadState.mockReset().mockResolvedValue(undefined);
+            await (intervalCallback as () => Promise<void>)();
+
+            expect(mockPost).toHaveBeenCalledTimes(1);
+            expect(mockSaveThreadState).toHaveBeenCalledWith({ "1": { root: part, parent: part } });
+        });
+
+        it("should not repost statuses when saving the marker fails and retry saving it", async () => {
+            const status = makeStatus({ id: "1", created_at: "2026-04-02T12:00:00.000Z", content: "Post" });
+            const expectedMarker = makeProcessedMarker(new Date(status.created_at).getTime(), "1");
+            mockLoadLastProcessedMarker.mockResolvedValue(previousMarker());
+            mockFetchNewToots.mockResolvedValue([status]);
+            mockSaveLastProcessedMarker.mockRejectedValueOnce(new Error("disk full"));
+            // the thread state on disk is lost as well, so only the in-memory marker prevents a repost
+            mockSaveThreadState.mockRejectedValue(new Error("disk full"));
+
+            await importMain();
+            expect(mockPost).toHaveBeenCalledTimes(1);
+
+            await (intervalCallback as () => Promise<void>)();
+
+            expect(mockPost).toHaveBeenCalledTimes(1);
+            expect(mockFetchNewToots).toHaveBeenLastCalledWith(expectedMarker);
+            expect(mockSaveLastProcessedMarker).toHaveBeenCalledTimes(2);
+            expect(mockSaveLastProcessedMarker).toHaveBeenLastCalledWith(expectedMarker);
+        });
+
+        it("should keep the app running when saving the marker on the first run fails", async () => {
+            mockLoadLastProcessedMarker.mockResolvedValue(makeProcessedMarker(0));
+            mockFetchNewToots.mockResolvedValue([makeStatus({ created_at: "2026-04-02T12:00:00.000Z" })]);
+            mockSaveLastProcessedMarker.mockRejectedValueOnce(new Error("disk full"));
+
+            await importMain();
+            await (intervalCallback as () => Promise<void>)();
+
+            // the marker from the first run is used and its save is retried, nothing is posted
+            expect(mockPost).not.toHaveBeenCalled();
+            expect(mockSaveLastProcessedMarker).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    // ── Partial messages ─────────────────────────────────────────────
+
+    describe("partial messages", () => {
+        const previousMarker = () => makeProcessedMarker(new Date("2026-04-01T00:00:00.000Z").getTime());
+        const firstPart = { uri: "at://part1", cid: "cid-part1" };
+
+        it("should pass the stored parts when resuming a partially published status", async () => {
+            const status = makeStatus({ id: "1", created_at: "2026-04-02T12:00:00.000Z", content: "Edited" });
+            mockLoadLastProcessedMarker.mockResolvedValue(previousMarker());
+            mockFetchNewToots.mockResolvedValue([status]);
+            mockLoadThreadState.mockResolvedValue({
+                "1": { root: firstPart, parent: firstPart, completedParts: 1, parts: ["Original 1", "Original 2"] }
+            });
+
+            await importMain();
+
+            expect(mockPost).toHaveBeenCalledWith("Edited", [], undefined, {
+                resumeFrom: {
+                    root: firstPart,
+                    parent: firstPart,
+                    completedParts: 1,
+                    parts: ["Original 1", "Original 2"]
+                },
+                onProgress: expect.any(Function)
+            });
+        });
+
+        it("should finish a partially published status as it is when it is skipped", async () => {
+            vi.stubEnv("MAX_POST_ATTEMPTS", "1");
+            vi.spyOn(console, "error").mockImplementation(() => {});
+            const status = makeStatus({ id: "1", created_at: "2026-04-02T12:00:00.000Z", content: "Long" });
+            mockLoadLastProcessedMarker.mockResolvedValue(previousMarker());
+            mockFetchNewToots.mockResolvedValue([status]);
+            const savedStates: unknown[] = [];
+            mockSaveThreadState.mockImplementation(async (state: unknown) => {
+                savedStates.push(structuredClone(state));
+            });
+            mockPost.mockImplementation(async (_content, _attachments, _thread, options) => {
+                await options.onProgress({ root: firstPart, parent: firstPart, completedParts: 1, parts: ["a", "b"] });
+                throw new Error("permanent error");
+            });
+
+            await importMain();
+
+            expect(savedStates.at(-1)).toEqual({ "1": { root: firstPart, parent: firstPart } });
             expect(mockSaveLastProcessedMarker).toHaveBeenCalledWith(
                 makeProcessedMarker(new Date(status.created_at).getTime(), "1")
             );

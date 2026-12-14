@@ -173,6 +173,27 @@ describe("utils", () => {
             await expect(loadThreadState()).rejects.toThrow("Invalid value");
         });
 
+        it("should load a partial entry with completedParts and parts", async () => {
+            const partialState = {
+                "mastodon-1": { ...threadState["mastodon-1"], completedParts: 1, parts: ["first", "second"] }
+            };
+            mockReadFile.mockResolvedValue(JSON.stringify(partialState));
+
+            await expect(loadThreadState()).resolves.toEqual(partialState);
+        });
+
+        it.each([
+            ["parts is not an array", { parts: "first" }],
+            ["parts contains non-strings", { parts: ["first", 2] }],
+            ["completedParts is zero", { completedParts: 0 }]
+        ])("should reject a thread state entry where %s", async (_description, invalidFields) => {
+            mockReadFile.mockResolvedValue(
+                JSON.stringify({ "mastodon-1": { ...threadState["mastodon-1"], ...invalidFields } })
+            );
+
+            await expect(loadThreadState()).rejects.toThrow("Invalid value");
+        });
+
         it("should save thread state", async () => {
             mockMkdir.mockResolvedValue(undefined);
             mockWriteFile.mockResolvedValue(undefined);

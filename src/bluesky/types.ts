@@ -18,4 +18,6 @@ export type BlueskyThreadReference = {
 /** Reference of the last published part plus the number of parts already published. */
 export type BlueskyPostProgress = BlueskyThreadReference & {
     completedParts: number;
+    /** All parts of the message as split on the first attempt. Missing in state from older versions. */
+    parts?: string[];
 };
