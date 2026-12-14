@@ -48,7 +48,16 @@ function makeStatus(overrides: Partial<Status> = {}): Status {
 }
 
 function mockFetch(
-    responses: Map<string, { ok: boolean; json: () => Promise<unknown>; status?: number; statusText?: string }>
+    responses: Map<
+        string,
+        {
+            ok: boolean;
+            json: () => Promise<unknown>;
+            status?: number;
+            statusText?: string;
+            headers?: Headers;
+        }
+    >
 ) {
     return vi.fn((input: string | URL | Request) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -58,7 +67,8 @@ function mockFetch(
                 ok: match.ok,
                 status: match.status ?? (match.ok ? 200 : 500),
                 statusText: match.statusText ?? (match.ok ? "OK" : "Internal Server Error"),
-                json: match.json
+                json: match.json,
+                headers: match.headers ?? new Headers()
             } as Response);
         }
         return Promise.reject(new Error(`Unexpected fetch call: ${url}`));
@@ -148,7 +158,150 @@ describe("mastodon", () => {
             expect(result[1].id).toBe("2");
         });
 
-        it("should filter out replies", async () => {
+        it("should load additional pages via next link", async () => {
+            const pageOne: Status[] = [makeStatus({ id: "1", content: "<p>Post 1</p>" })];
+            const pageTwo: Status[] = [makeStatus({ id: "2", content: "<p>Post 2</p>" })];
+            const nextLink = `${INSTANCE_URL}/api/v1/accounts/${ACCOUNT_ID}/statuses?max_id=1`;
+
+            const responses = new Map([
+                [
+                    `${INSTANCE_URL}/api/v1/accounts/lookup?acct=${USERNAME}`,
+                    { ok: true, json: async () => makeAccount() }
+                ],
+                [
+                    `${INSTANCE_URL}/api/v1/accounts/${ACCOUNT_ID}/statuses`,
+                    {
+                        ok: true,
+                        json: async () => pageOne,
+                        headers: new Headers({ Link: `<${nextLink}>; rel="next"` })
+                    }
+                ],
+                [nextLink, { ok: true, json: async () => pageTwo }]
+            ]);
+            const fetchMock = mockFetch(responses);
+            vi.stubGlobal("fetch", fetchMock);
+
+            const result = await fetchNewToots({ createdAt: new Date("2026-01-01T00:00:00.000Z").getTime(), id: null });
+
+            expect(result).toHaveLength(2);
+            expect(result.map((status) => status.id)).toEqual(["1", "2"]);
+            expect(fetchMock).toHaveBeenCalledWith(nextLink);
+        });
+
+        describe("pagination stop", () => {
+            const STATUSES_URL = `${INSTANCE_URL}/api/v1/accounts/${ACCOUNT_ID}/statuses`;
+            const PAGE_2_URL = `${STATUSES_URL}?max_id=page2`;
+            const PAGE_3_URL = `${STATUSES_URL}?max_id=page3`;
+            const processedMarker = { createdAt: new Date("2026-04-01T12:00:00.000Z").getTime(), id: "10" };
+
+            function setupPages(pages: Status[][]) {
+                const urls = [STATUSES_URL, PAGE_2_URL, PAGE_3_URL];
+                const responses = new Map<string, { ok: boolean; json: () => Promise<unknown>; headers?: Headers }>([
+                    [
+                        `${INSTANCE_URL}/api/v1/accounts/lookup?acct=${USERNAME}`,
+                        { ok: true, json: async () => makeAccount() }
+                    ]
+                ]);
+                pages.forEach((page, index) => {
+                    const next = urls[index + 1];
+                    responses.set(urls[index], {
+                        ok: true,
+                        json: async () => page,
+                        headers: next ? new Headers({ Link: `<${next}>; rel="next"` }) : new Headers()
+                    });
+                });
+                const fetchMock = mockFetch(responses);
+                vi.stubGlobal("fetch", fetchMock);
+                return fetchMock;
+            }
+
+            const newStatus = (id: string, overrides: Partial<Status> = {}) =>
+                makeStatus({ id, created_at: "2026-04-02T12:00:00.000Z", ...overrides });
+            const oldStatus = (id: string, overrides: Partial<Status> = {}) =>
+                makeStatus({ id, created_at: "2026-04-01T12:00:00.000Z", ...overrides });
+
+            it("should stop paging at the page that contains an already processed status", async () => {
+                const fetchMock = setupPages([[newStatus("12"), newStatus("11")], [oldStatus("10")], [oldStatus("9")]]);
+
+                const result = await fetchNewToots(processedMarker);
+
+                expect(result.map((status) => status.id)).toEqual(["12", "11", "10"]);
+                expect(fetchMock).toHaveBeenCalledWith(PAGE_2_URL);
+                expect(fetchMock).not.toHaveBeenCalledWith(PAGE_3_URL);
+            });
+
+            it("should load only the first page when it already contains a processed status", async () => {
+                const fetchMock = setupPages([[newStatus("11"), oldStatus("10")], [oldStatus("9")]]);
+
+                const result = await fetchNewToots(processedMarker);
+
+                expect(result.map((status) => status.id)).toEqual(["11", "10"]);
+                expect(fetchMock).not.toHaveBeenCalledWith(PAGE_2_URL);
+            });
+
+            it("should keep paging past processed statuses that are filtered out", async () => {
+                vi.stubEnv("IGNORE_TAGS", "ignored");
+                const fetchMock = setupPages([
+                    [newStatus("12")],
+                    [
+                        oldStatus("10", { reblog: makeStatus({ id: "original" }) }),
+                        oldStatus("9", { in_reply_to_id: "99", in_reply_to_account_id: "88" }),
+                        oldStatus("8", { tags: [{ name: "ignored", url: "https://example.com/ignored" }] })
+                    ],
+                    [oldStatus("7")]
+                ]);
+
+                const result = await fetchNewToots(processedMarker);
+
+                // "7" is the direct predecessor of "12" after filtering and must be part of the result
+                expect(result.map((status) => status.id)).toEqual(["12", "7"]);
+                expect(fetchMock).toHaveBeenCalledWith(PAGE_3_URL);
+            });
+
+            it("should load only the first page without a processed marker", async () => {
+                const fetchMock = setupPages([[newStatus("12")], [oldStatus("10")]]);
+
+                await fetchNewToots();
+
+                expect(fetchMock).not.toHaveBeenCalledWith(PAGE_2_URL);
+            });
+
+            it("should load only the first page for the initial processed marker", async () => {
+                const fetchMock = setupPages([[newStatus("12")], [oldStatus("10")]]);
+
+                await fetchNewToots({ createdAt: 0, id: null });
+
+                expect(fetchMock).not.toHaveBeenCalledWith(PAGE_2_URL);
+            });
+        });
+
+        it("should keep replies to own account", async () => {
+            const statuses: Status[] = [
+                makeStatus({ id: "1", content: "<p>Normal post</p>" }),
+                makeStatus({
+                    id: "2",
+                    content: "<p>Self reply</p>",
+                    in_reply_to_id: "1",
+                    in_reply_to_account_id: ACCOUNT_ID
+                })
+            ];
+
+            const responses = new Map([
+                [
+                    `${INSTANCE_URL}/api/v1/accounts/lookup?acct=${USERNAME}`,
+                    { ok: true, json: async () => makeAccount() }
+                ],
+                [`${INSTANCE_URL}/api/v1/accounts/${ACCOUNT_ID}/statuses`, { ok: true, json: async () => statuses }]
+            ]);
+            vi.stubGlobal("fetch", mockFetch(responses));
+
+            const result = await fetchNewToots();
+            expect(result).toHaveLength(2);
+            expect(result[0].id).toBe("1");
+            expect(result[1].id).toBe("2");
+        });
+
+        it("should filter out replies to other accounts", async () => {
             const statuses: Status[] = [
                 makeStatus({ id: "1", content: "<p>Normal post</p>" }),
                 makeStatus({ id: "2", content: "<p>Reply</p>", in_reply_to_id: "99", in_reply_to_account_id: "88" })
