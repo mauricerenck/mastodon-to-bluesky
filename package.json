@@ -21,7 +21,7 @@
     "sanitize-html": "^2.19.0"
   },
   "devDependencies": {
-    "@types/node": "^22.20.7",
+    "@types/node": "^22.20.8",
     "@types/sanitize-html": "^2.16.2",
     "@vitest/coverage-v8": "^5.1.2",
     "istanbul-badges-readme": "^1.9.0",
